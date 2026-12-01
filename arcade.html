@@ -1,0 +1,182 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Prompt Arcade — describe a game, play it instantly</title>
+<script defer src="https://cdn.jsdelivr.net/npm/@pollinations/ui@0.1.0-alpha.20/dist/connect.js"></script>
+<style>
+body{background:#0b0b10;color:#e8e8ee;font-family:system-ui,sans-serif;max-width:720px;margin:0 auto;padding:1rem}
+h1{font-size:1.35rem}h1 span{color:#f5a623}
+.hint{color:#8b8b95;font-size:.9rem}
+polli-connect{display:block;margin:1rem 0}
+textarea{width:100%;min-height:80px;background:#18181f;color:#eee;border:1px solid #333;border-radius:8px;padding:.6rem;font:inherit}
+button{background:#f5a623;color:#111;border:0;border-radius:8px;padding:.6rem 1.2rem;font:inherit;font-weight:600;cursor:pointer;margin-top:.5rem}
+button:disabled{opacity:.5}
+canvas{width:100%;border-radius:8px;display:block;background:#101018;margin-top:1rem;touch-action:none}
+.score{color:#8fd08f;font-size:.9rem;margin:.4rem 0}
+.share{margin-top:1rem;padding:.7rem;background:#18181f;border-radius:8px;font-size:.9rem;word-break:break-all;display:none}
+.badge{margin-top:2rem;display:inline-block}
+</style>
+</head>
+<body>
+<h1>Prompt <span>Arcade</span></h1>
+<p class="hint">Describe any game — a playable arcade version appears below. Pollinations writes the rules and paints the backdrop; the engine enforces them safely. Sign in to spend your own Pollen.</p>
+<polli-connect></polli-connect>
+<textarea id="idea" placeholder="a cat on the Moon dodging meteor showers and collecting fish"></textarea>
+<button id="go">Build &amp; play</button>
+<canvas id="cv" width="640" height="400"></canvas>
+<div class="score" id="score">Score: 0</div>
+<div class="share" id="share"></div>
+<a class="badge" href="https://pollinations.ai/?ref=badge"><img src="https://raw.githubusercontent.com/pollinations/pollinations/main/packages/ui/src/brand/badge-made-with.svg" alt="Made with pollinations.ai"></a>
+<script>
+const $=s=>document.querySelector(s);
+const pc=document.querySelector('polli-connect');
+const cv=$('#cv'),ctx=cv.getContext('2d');
+
+async function api(path,opts={}){
+  const key=pc&&pc.apiKey?'?key='+encodeURIComponent(pc.apiKey):'';
+  const r=await fetch('https://gen.pollinations.ai'+path+key,opts);
+  if(!r.ok)throw new Error('HTTP '+r.status);
+  return r;
+}
+
+// keyless fallback for the design call (legacy endpoint, small free tier)
+async function designKeyless(idea){
+  const sys='Output ONLY JSON: {"theme":"...","mechanic":"dodge|collect|defend","speed":1..3,"items":3..9,"seconds":30|45|60,"palette":["#hex"...],"backdrop":"short image prompt"}';
+  const r=await fetch('https://text.pollinations.ai/openai?referrer=prompt-arcade',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({model:'openai-fast',max_tokens:220,messages:[{role:'system',content:sys},{role:'user',content:idea}]})});
+  if(!r.ok)throw new Error('design HTTP '+r.status);
+  const d=await r.json();
+  return d.choices[0].message.content;
+}
+
+async function designGame(idea){
+  const sys='You design arcade games. Output ONLY JSON: {"theme":"...","mechanic":"dodge|collect|defend","speed":1..3,"items":3..9,"seconds":30|45|60,"palette":["#hex","#hex","#hex"],"backdrop":"short image prompt"}. mechanic=dodge: avoid falling hazards. collect: grab falling pickups. defend: shield a base from incoming hazards.';
+  let raw;
+  try{
+    const r=await api('/v1/chat/completions',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({model:'openai/gpt-5.4-nano',max_tokens:220,messages:[{role:'system',content:sys},{role:'user',content:idea}]})});
+    const d=await r.json(); raw=d.choices[0].message.content;
+  }catch(e){ raw=await designKeyless(idea); }
+  const t=raw.replace(/```json|```/g,'').trim();
+  const j=JSON.parse(t.slice(t.indexOf('{'),t.lastIndexOf('}')+1));
+  // SAFETY CLAMP: model output never executed — only whitelisted fields, bounded ranges
+  return {
+    theme:String(j.theme||'Arcade').slice(0,60),
+    mechanic:['dodge','collect','defend'].includes(j.mechanic)?j.mechanic:'dodge',
+    speed:Math.min(3,Math.max(1,+j.speed||1.5)),
+    items:Math.min(9,Math.max(3,+j.items||5)),
+    seconds:[30,45,60].includes(j.seconds)?j.seconds:45,
+    palette:/^#[0-9a-f]{6}$/i.test(j.palette?.[0]||'')?j.palette.slice(0,3):['#f5a623','#4a7dff','#e8e8ee'],
+    backdrop:String(j.backdrop||'pixel art space background').slice(0,120)
+  };
+}
+
+let G=null,run=false,px=320,items=[],score=0,t0=0,raf=0,shield=0;
+
+async function makeBackdrop(cfg){
+  // try gen first, then legacy host (keyless)
+  const prompts=[encodeURIComponent(cfg.backdrop)];
+  try{
+    const r=await api('/image/'+prompts[0]+'?model=black-forest-labs/flux.1-schnell&width=640&height=400&nologo=true&seed='+Math.floor(Math.random()*1e9));
+    return URL.createObjectURL(await r.blob());
+  }catch(e){}
+  try{
+    const r=await fetch('https://image.pollinations.ai/prompt/'+prompts[0]+'?model=flux&width=640&height=400&nologo=true&seed='+Math.floor(Math.random()*1e9));
+    if(!r.ok)throw 0;
+    return URL.createObjectURL(await r.blob());
+  }catch(e){return null}
+}
+
+function spawn(){
+  const x=Math.random()*600+20;
+  items.push({x,y:-20,vy:(1.6+G.speed*0.8)*1.0});
+}
+
+function tick(ts){
+  if(!run)return;
+  const dt=Math.min(33,ts-(t0||ts));t0=ts;
+  ctx.clearRect(0,0,640,400);
+  if(G._bg)ctx.drawImage(G._bg,0,0);
+  ctx.fillStyle=G.palette[0];
+  ctx.beginPath();ctx.arc(px,370,14,0,7);ctx.fill();
+  if(G.mechanic==='defend'){
+    ctx.strokeStyle=G.palette[2];ctx.lineWidth=3;
+    ctx.beginPath();ctx.arc(320,340,26,Math.PI*1.1,Math.PI*1.9);ctx.stroke();
+  }
+  if(items.length<G.items&&Math.random()<0.03)spawn();
+  items.forEach(it=>{
+    it.y+=it.vy*(dt/16);
+    ctx.fillStyle=G.palette[1];
+    ctx.fillRect(it.x-6,it.y-6,12,12);
+    const dx=it.x-px,dy=it.y-370,d=Math.hypot(dx,dy);
+    if(d<18){
+      it.y=999;
+      if(G.mechanic==='collect')score+=10;
+      else if(G.mechanic==='dodge')score=Math.max(0,score-5);
+      else {shield+=20;score+=5}
+    } else if(it.y>410){
+      it.y=999;
+      if(G.mechanic==='defend'){score=Math.max(0,score-5)}
+      else if(G.mechanic==='dodge')score+=2;
+    }
+  });
+  items=items.filter(it=>it.y<999);
+  $('#score').textContent='Score: '+score+(G.mechanic==='defend'?'  Shield: '+Math.min(100,shield):'');
+  const el=(ts-+G._start)/1000;
+  if(el>G.seconds){run=false;finish();return}
+  raf=requestAnimationFrame(tick);
+}
+
+function finish(){
+  const cfg=btoa(JSON.stringify({theme:G.theme,mechanic:G.mechanic,speed:G.speed,items:G.items,seconds:G.seconds,palette:G.palette,backdrop:G.backdrop})).replace(/=/g,'');
+  const url=location.origin+location.pathname+'#g='+cfg;
+  const sh=$('#share');
+  sh.style.display='block';
+  sh.innerHTML='Game over — score <b>'+score+'</b><br>Share link (no sign-in needed to play):<br><a href="'+url+'" style="color:#8fd08f">'+url+'</a>';
+}
+
+function start(){
+  items=[];score=0;shield=0;px=320;
+  G._start=Date.now();run=true;
+  $('#share').style.display='none';
+  raf=requestAnimationFrame(tick);
+}
+
+function fromHash(){
+  const m=location.hash.match(/#g=([A-Za-z0-9_\-]+)/);
+  if(!m)return false;
+  try{
+    const j=JSON.parse(atob(m[1].replace(/-/g,'+').replace(/_/g,'')));
+    if(j&&j.mechanic&&j.palette){G=j;return true}
+  }catch(e){}
+  return false;
+}
+
+async function go(){
+  const idea=$('#idea').value.trim();
+  $('#go').disabled=true;
+  try{
+    G=await designGame(idea);
+    G._bg=await makeBackdrop(G);
+    start();
+  }catch(e){$('#score').textContent='Error: '+e.message}
+  $('#go').disabled=false;
+}
+$('#go').onclick=go;
+$('#idea').addEventListener('keydown',e=>{if(e.key==='Enter'&&(e.metaKey||e.ctrlKey))go()});
+document.addEventListener('keydown',e=>{
+  if(!run)return;
+  if(e.key==='ArrowLeft'||e.key==='a')px=Math.max(14,px-22);
+  if(e.key==='ArrowRight'||e.key==='d')px=Math.min(626,px+22);
+});
+cv.addEventListener('pointermove',e=>{
+  if(!run)return;
+  const r=cv.getBoundingClientRect();
+  px=Math.max(14,Math.min(626,(e.clientX-r.left)*(640/r.width)));
+});
+if(fromHash()){start()}
+</script>
+</body>
+</html>
